@@ -12,6 +12,11 @@
  #include "secrets.h"      // untracked credentials
  #include <esp_mac.h>
  #include <PubSubClient.h>
+ // Setup hotspot (WifiSetup.h). Must come before TFT_eSPI, which defines
+ // FS_NO_GLOBALS and breaks WebServer.h if that is included later.
+ #include <WebServer.h>
+ #include <DNSServer.h>
+ #include <Preferences.h>
  #include <Adafruit_SHT31.h>
  #include <BH1750.h>
 
@@ -20,6 +25,10 @@
  #define I2C_SCL     9
  #define MIC_PIN     5      // must be an ADC1 pin (ADC2 fails with Wi-Fi on)
  #define BUZZER_PIN  7
+ // Sensor supply (SENS_3V3) when JP_SENS is 1-2 (Mode A). In Mode B the
+ // sensors run from STAR_3V3 and this pin drives nothing, so cycling it is
+ // harmless. SHT3x + BH1750 draw <1 mA; the pin gives 3.3 V up to ~40 mA.
+ #define SENS_PWR_PIN 6
 
  #define SHT3X_ADDR   0x44  // 0x45 if ADDR pin high
  #define BH1750_ADDR  0x23  // 0x5C if ADDR pin high
@@ -27,15 +36,32 @@
  // ============================ WI-FI ===========================
  // SSID and password live in secrets.h - see secrets.example.h
 
+ // Test switch: 0 keeps the radio off entirely (no scan, no MQTT, no NTP
+ // sync). Used to check whether Wi-Fi TX bursts trigger the I2C dropouts
+ // and the mic spikes. Leave at 1 for normal use.
+ #define WIFI_ENABLE 1
+
  const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
  const unsigned long WIFI_RETRY_DELAY_MS     = 5000;
 
  // ============================ MQTT ============================
  // Topics: classroom/<room>/<node>/{telemetry,status,alert}
- const char*    MQTT_HOST      = "192.168.1.8";   // <-- broker LAN IP
+ // Server address and room are set from a phone (WifiSetup.h). These two are
+ // only used until that page has been saved once.
+ const char*    MQTT_HOST_DEFAULT = "192.168.1.8";
  const uint16_t MQTT_PORT      = 1883;
  // MQTT_USER / MQTT_PASS live in secrets.h
- const char*    ROOM_ID        = "room-101";       // <-- set per room
+ const char*    ROOM_ID_DEFAULT   = "room-101";
+
+ // Setup hotspot password (8+ chars). Override in secrets.h if you like.
+ #ifndef SETUP_AP_PASS
+ #define SETUP_AP_PASS "classroom"
+ #endif
+
+ // Live network settings: flash (phone setup page) first, then secrets.h / defaults.
+ String cfgSsid, cfgPass, cfgBroker, cfgRoom;
+ bool   setupOpen         = false;   // setup hotspot is up (shown on the TFT footer)
+ bool   mqttEverConnected = false;   // once true, the hotspot stays closed until power-off
 
  const unsigned long MQTT_RECONNECT_MS = 5000;
  const uint16_t      MQTT_KEEPALIVE_S  = 30;
@@ -59,7 +85,19 @@
  const float LUX_MAX      = 800.0;
  const float SOUND_MAX_DB = 70.0;
 
- // Hysteresis: how far back inside the band a reading must return before
+ // Light calibration: lux = raw * LUX_CAL_GAIN + LUX_CAL_OFFSET.
+// 2026-12-03: reads ~160 lx under a reference meter, so offset +160 for now.
+// A window or cover in front of the BH1750 cuts light by a fixed PERCENT,
+// which is a gain, not an offset. To tell which: take two meter readings,
+// one dim (lights off) and one bright, then
+//   gain   = (meter2 - meter1) / (raw2 - raw1)
+//   offset = meter1 - raw1 * gain
+// If the dim reading is also ~160 low, keep the offset; if it is close,
+// set offset 0 and use the gain.
+const float LUX_CAL_GAIN   = 1.0f;
+const float LUX_CAL_OFFSET = 160.0f;
+
+// Hysteresis: how far back inside the band a reading must return before
  // the alarm clears (stops chatter on the line).
  const float TEMP_HYST  = 0.5;
  const float LUX_HYST   = 25.0;
@@ -73,7 +111,7 @@
  const float    ADC_VREF      = 3.3f;
  const float    MIC_REF_V     = 0.00631f;
  const float    MIC_DB_OFFSET = 94.0f;
- const float    MIC_CAL_DB    = -77.0f;    // from calibration 2026-08-28
+ const float    MIC_CAL_DB    = -77.0f;    // 2026-08-28 value. The +20 of 2026-11-26 compensated a dead module (~17 mA draw); undone 2026-11-28 after the swap. Re-check against a meter.
 
  float          micBias       = ADC_MAX / 2.0f;  // DC offset, measured at boot
  float          soundRmsMv    = 0;                // last reading, for calibration
@@ -108,6 +146,8 @@
  unsigned long lastRead   = 0;
  uint32_t      shtFails   = 0;
  uint32_t      luxFails   = 0;
+ uint32_t      i2cRecoveries = 0;   // soft bus clears since boot
+ uint32_t      sensPowerCycles = 0; // runtime GPIO6 power-cycles (boot one not counted)
 
  bool alertTemp  = false;
  bool alertLight = false;
@@ -187,52 +227,69 @@
    return 20.0f * log10f(vrms / MIC_REF_V) + MIC_DB_OFFSET + MIC_CAL_DB;
  }
 
- // Fills soundAvgDb / soundMaxDb from RMS sub-windows (DC bias removed).
+ bool soundClipped = false;   // >1% of the last window sat on a rail
+
+ // Fills soundAvgDb / soundMaxDb from RMS sub-windows. Each sub-window
+ // removes its OWN mean, so DC drift after boot no longer reads as sound.
+ // Samples at 0/4095 stay out of the RMS (the S3 ADC throws isolated rail
+ // glitches with Wi-Fi on), but they are counted: more than 1% of them is
+ // real clipping, and the reading is flagged as an underestimate.
  void readSound() {
    const uint16_t SUB_MS    = 10;
    const uint8_t  SUB_COUNT = MIC_WINDOW_MS / SUB_MS;
 
-   float sumDb    = 0;
-   float maxDb    = -200.0f;
-   float sumSqAll = 0;
-   uint32_t nAll  = 0;
-   int rawMin = 4095, rawMax = 0;
-   double rawSum = 0;
+   float    msSum  = 0;          // mean-square, summed over sub-windows
+   uint8_t  used   = 0;
+   float    maxDb  = -200.0f;
+   uint32_t nAll   = 0;
+   int      rawMin = 4095, rawMax = 0;
+   double   rawSum = 0;
+   uint32_t railed = 0;
 
    for (uint8_t s = 0; s < SUB_COUNT; s++) {
      unsigned long start = millis();
-     float  sumSq = 0;
+     float    sum = 0, sumSq = 0;
      uint32_t n   = 0;
 
      while (millis() - start < SUB_MS) {
        int raw = analogRead(MIC_PIN);
-       if (raw <= 0 || raw >= 4095) continue;   // drop ESP32 ADC rail glitches
+       if (raw <= 0 || raw >= 4095) { railed++; continue; }
        if (raw < rawMin) rawMin = raw;
        if (raw > rawMax) rawMax = raw;
        rawSum += raw;
 
-       float ac = raw - micBias;
-       sumSq += ac * ac;
+       // Shifting by the boot bias only keeps the float sums small;
+       // the window mean is subtracted below.
+       float x = raw - micBias;
+       sum   += x;
+       sumSq += x * x;
        n++;
      }
      if (n == 0) continue;
+     nAll += n;
 
-     float rmsCounts = sqrtf(sumSq / n);
-     float db        = countsToDb(rmsCounts);
-     sumDb += db;
+     float mean = sum / n;
+     float ms   = fmaxf(0.0f, sumSq / n - mean * mean);   // AC power only
+     float db   = countsToDb(sqrtf(ms));
      if (db > maxDb) maxDb = db;
-
-     sumSqAll += sumSq;
-     nAll     += n;
+     msSum += ms;
+     used++;
    }
 
-   soundAvgDb = sumDb / SUB_COUNT;
+   soundClipped = railed * 100 > nAll + railed;      // >1% of all samples
+   float rmsAll = used ? sqrtf(msSum / used) : 0.0f;
+   soundAvgDb = countsToDb(rmsAll);                // energy average, not mean of dB
    soundMaxDb = maxDb;
-   soundRmsMv = nAll ? (sqrtf(sumSqAll / nAll) * ADC_VREF / ADC_MAX) * 1000.0f : 0.0f;
+   soundRmsMv = rmsAll * ADC_VREF / ADC_MAX * 1000.0f;
 
    if (SOUND_DEBUG && nAll) {
-     Serial.printf("# mic raw: mean=%.0f min=%d max=%d p-p=%d  (bias=%.0f)\n",
-                   rawSum / nAll, rawMin, rawMax, rawMax - rawMin, micBias);
+     Serial.printf("# mic raw: mean=%.0f min=%d max=%d p-p=%d  (bias=%.0f) railed=%lu%s\n",
+                   rawSum / nAll, rawMin, rawMax, rawMax - rawMin, micBias,
+                   (unsigned long)railed, soundClipped ? "  CLIPPED" : "");
+   } else if (SOUND_DEBUG) {
+     Serial.printf("# mic raw: ALL %lu samples railed, pin reads %d now "
+                   "(0 = MIC_OUT at GND, 4095 = MIC_OUT at 3V3)\n",
+                   (unsigned long)railed, analogRead(MIC_PIN));
    }
  }
 
@@ -240,7 +297,85 @@
  float readLux() {
    if (!bh1750Ready) return -1.0f;
    float lux = lightMeter.readLightLevel();
-   return (lux < 0) ? -1.0f : lux;
+   if (lux < 0) return -1.0f;
+  lux = lux * LUX_CAL_GAIN + LUX_CAL_OFFSET;
+  return (lux < 0) ? 0.0f : lux;   // a negative offset must not fake a read failure
+ }
+
+ // Remove the sensors' supply for 300 ms. Clears a wedge that survives an
+ // ESP reset (RevF fault: only power-off cleared it). SDA/SCL go to plain
+ // INPUT first so the ESP can't back-power the modules through their
+ // pull-ups while the rail is off. Caller must have stopped Wire.
+ void sensorPowerCycle() {
+   pinMode(I2C_SDA, INPUT);
+   pinMode(I2C_SCL, INPUT);
+   digitalWrite(SENS_PWR_PIN, LOW);
+   delay(300);
+   digitalWrite(SENS_PWR_PIN, HIGH);
+   delay(50);                          // SHT3x needs ~1 ms, BH1750 ~10 ms
+ }
+
+ static bool sensorsBegin() {
+   shtReady = sht3x.begin(SHT3X_ADDR);
+   if (shtReady) sht3x.heater(false);
+   // begin() re-sends the mode, which a BH1750 loses if it resets
+   bh1750Ready = lightMeter.begin(BH1750::CONTINUOUS_HIGH_RES_MODE);
+   return shtReady && bh1750Ready;
+ }
+
+ // Free a slave stuck mid-byte (holding SDA low), send a STOP, then
+ // restart Wire and both sensors. If that leaves either sensor failing,
+ // power-cycle them through GPIO6 and try once more.
+ void i2cRecover() {
+   i2cRecoveries++;
+   Wire.end();
+   // With the ESP's I2C block released and no internal pull, only the
+   // modules' own pull-ups act: a line still LOW here is being held by
+   // something on the board, not by the ESP.
+   pinMode(I2C_SDA, INPUT);
+   pinMode(I2C_SCL, INPUT);
+   delay(2);
+   Serial.printf("# I2C released: SDA=%d SCL=%d (0 = held low externally)\n",
+                 digitalRead(I2C_SDA), digitalRead(I2C_SCL));
+
+   pinMode(I2C_SDA, INPUT_PULLUP);
+   pinMode(I2C_SCL, OUTPUT_OPEN_DRAIN);
+   digitalWrite(I2C_SCL, HIGH);
+   delayMicroseconds(5);
+   for (uint8_t i = 0; i < 9 && digitalRead(I2C_SDA) == LOW; i++) {
+     digitalWrite(I2C_SCL, LOW);  delayMicroseconds(5);
+     digitalWrite(I2C_SCL, HIGH); delayMicroseconds(5);
+   }
+   // STOP: SDA rises while SCL is high
+   digitalWrite(I2C_SCL, LOW);   delayMicroseconds(5);
+   pinMode(I2C_SDA, OUTPUT_OPEN_DRAIN);
+   digitalWrite(I2C_SDA, LOW);   delayMicroseconds(5);
+   digitalWrite(I2C_SCL, HIGH);  delayMicroseconds(5);
+   digitalWrite(I2C_SDA, HIGH);  delayMicroseconds(5);
+
+   bool wireOk = Wire.begin(I2C_SDA, I2C_SCL);
+   Wire.setClock(100000);
+   // Raw probe: 0 = ACK, 2 = NACK (absent/unpowered), 5 = timeout
+   // (SCL held), 4 = Wire not running.
+   Wire.beginTransmission(SHT3X_ADDR);  uint8_t eSht = Wire.endTransmission();
+   Wire.beginTransmission(BH1750_ADDR); uint8_t eBh  = Wire.endTransmission();
+   Serial.printf("# I2C after clear: SDA=%d SCL=%d, Wire.begin %s, probe SHT3x=%u BH1750=%u\n",
+                 gpio_get_level((gpio_num_t)I2C_SDA), gpio_get_level((gpio_num_t)I2C_SCL),
+                 wireOk ? "ok" : "FAILED", eSht, eBh);
+
+   sensorsBegin();
+   Serial.printf("# I2C recover done: SHT3x %s, BH1750 %s\n",
+                 shtReady ? "ok" : "FAIL", bh1750Ready ? "ok" : "FAIL");
+   if (shtReady && bh1750Ready) return;
+
+   Wire.end();
+   sensorPowerCycle();
+   sensPowerCycles++;
+   Wire.begin(I2C_SDA, I2C_SCL);
+   Wire.setClock(100000);
+   sensorsBegin();
+   Serial.printf("# I2C power-cycle at %lu: SHT3x %s, BH1750 %s\n", millis(),
+                 shtReady ? "ok" : "FAIL", bh1750Ready ? "ok" : "FAIL");
  }
 
  void evaluateAlarms(bool tempOk, float temp, bool luxOk, float lux, float soundPeak) {
@@ -329,6 +464,8 @@
      Serial.print(F(", seq ")); Serial.print(seq);
      Serial.println(timeValid() ? F(", time ok") : F(", time NOT synced"));
    }
+   Serial.printf("| I2C  : %lu recover, %lu power-cycle\n",
+                 (unsigned long)i2cRecoveries, (unsigned long)sensPowerCycles);
    Serial.println(F("+------------------------------+"));
  }
 
@@ -362,11 +499,11 @@
    switch (wifiState) {
 
      case WIFI_ST_SCAN:
-       Serial.print(F("Wi-Fi: scanning for \"")); Serial.print(WIFI_SSID);
+       Serial.print(F("Wi-Fi: scanning for \"")); Serial.print(cfgSsid);
        Serial.println(F("\"..."));
-       if (wifiSsidInRange(WIFI_SSID)) {
+       if (wifiSsidInRange(cfgSsid.c_str())) {
          Serial.println(F("Wi-Fi: found, connecting..."));
-         WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+         WiFi.begin(cfgSsid.c_str(), cfgPass.c_str());
          wifiState      = WIFI_ST_CONNECTING;
          wifiStateSince = millis();
        } else {
@@ -421,18 +558,19 @@
    snprintf(id, sizeof(id), "%02x%02x%02x", mac[3], mac[4], mac[5]);
    nodeId = id;
 
-   String base    = String("classroom/") + ROOM_ID + "/" + nodeId + "/";
+   String base    = String("classroom/") + cfgRoom + "/" + nodeId + "/";
    topicTelemetry = base + "telemetry";
    topicStatus    = base + "status";
    topicAlert     = base + "alert";
 
-   mqtt.setServer(MQTT_HOST, MQTT_PORT);
+   // PubSubClient keeps this pointer: cfgBroker must not change after this call.
+   mqtt.setServer(cfgBroker.c_str(), MQTT_PORT);
    mqtt.setKeepAlive(MQTT_KEEPALIVE_S);
    mqtt.setSocketTimeout(3);
    mqtt.setBufferSize(512);
 
    Serial.print(F("MQTT: node id ")); Serial.print(nodeId);
-   Serial.print(F(", topic base classroom/")); Serial.print(ROOM_ID);
+   Serial.print(F(", topic base classroom/")); Serial.print(cfgRoom);
    Serial.print('/'); Serial.println(nodeId);
  }
 
@@ -441,13 +579,14 @@
    const char* pass = strlen(MQTT_PASS) ? MQTT_PASS : nullptr;
 
    Serial.print(F("MQTT: connecting to "));
-   Serial.print(MQTT_HOST); Serial.print(':'); Serial.print(MQTT_PORT); Serial.print(F("... "));
+   Serial.print(cfgBroker); Serial.print(':'); Serial.print(MQTT_PORT); Serial.print(F("... "));
 
    // Last Will -> broker publishes "offline" (retained) if this node drops.
    bool ok = mqtt.connect(nodeId.c_str(), user, pass,
                           topicStatus.c_str(), 0, true, "offline");
    if (ok) {
      Serial.println(F("connected"));
+     mqttEverConnected = true;
      mqtt.publish(topicStatus.c_str(), "online", true);
      lastAlertMask = -1;
    } else {
@@ -486,11 +625,13 @@
      "{\"ts\":%ld,\"ts_valid\":%s,\"uptime_ms\":%lu,\"seq\":%lu,"
      "\"temp_c\":%s,\"hum_pct\":%s,\"lux\":%s,"
      "\"sound_avg_db\":%.1f,\"sound_peak_db\":%.1f,\"sound_calibrated\":%s,"
+     "\"sound_clipped\":%s,"
      "\"alerts\":\"%s%s%s\",\"rssi\":%d}",
      (long)(tsOk ? now : 0), tsOk ? "true" : "false",
      millis(), (unsigned long)(++seq),
      tb, hb, lb,
      soundAvgDb, soundMaxDb, (MIC_CAL_DB != 0.0f) ? "true" : "false",
+     soundClipped ? "true" : "false",
      alertTemp ? "T" : "-", alertLight ? "L" : "-", alertSound ? "S" : "-",
      WiFi.RSSI());
 
@@ -516,6 +657,9 @@
    mqtt.publish(topicAlert.c_str(), payload, true);
  }
 
+ // Phone setup hotspot. After the MQTT section: it uses mqtt and wifiState.
+ #include "WifiSetup.h"
+
  // ============================ SETUP ==========================
  void setup() {
    Serial.begin(115200);
@@ -527,16 +671,28 @@
    pinMode(BUZZER_PIN, OUTPUT);
    noTone(BUZZER_PIN);
 
+   // The carrier routes the shield's SD lines but nothing uses them.
+   // Drive the master-side ones instead of leaving floating copper beside
+   // I2C; SD_CS high keeps any card deselected. MISO (GPIO21) is driven
+   // by the card, so it only gets a pull-down, never an output.
+   for (uint8_t p : {18, 47}) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
+   pinMode(21, INPUT_PULLDOWN);
+   pinMode(41, OUTPUT);
+   digitalWrite(41, HIGH);
+
    analogReadResolution(12);
    analogSetPinAttenuation(MIC_PIN, ADC_11db);   // full 0-3.3V range
-   // Touch shares LCD_RS/LCD_CS and is read on ADC1; same range as the mic.
-   analogSetPinAttenuation(TFT_DC, ADC_11db);
-   analogSetPinAttenuation(TFT_CS, ADC_11db);
 
    // Panel first, so the splash is up while the rest of the boot runs.
    // tftBegin() only drives the parallel bus pins, so it cannot disturb
    // the idle I2C levels preflightBus() reads next.
    tftBegin();
+
+   // Sensors start from a clean power-on every boot, so a wedge that
+   // survived RST is gone before the preflight looks at the bus.
+   pinMode(SENS_PWR_PIN, OUTPUT);
+   gpio_set_drive_capability((gpio_num_t)SENS_PWR_PIN, GPIO_DRIVE_CAP_3);
+   sensorPowerCycle();
 
    // Self-test before anything is brought up. Brings Wire up as a side
    // effect, so the sensor begin() calls below can use it directly.
@@ -565,11 +721,16 @@
      Serial.printf("BH1750 NOT found at 0x%02X - try 0x5C\n", BH1750_ADDR);
    }
 
-   WiFi.mode(WIFI_STA);
-   WiFi.disconnect();
+   if (WIFI_ENABLE) {
+     WiFi.mode(WIFI_STA);
+     WiFi.disconnect();
+   } else {
+     Serial.println(F("# Wi-Fi DISABLED (WIFI_ENABLE 0) - radio stays off"));
+   }
    wifiState      = WIFI_ST_SCAN;
    wifiStateSince = millis();
 
+   loadNetSettings();     // before mqttInit: it sets the room and server address
    mqttInit();
    configTime(GMT_OFFSET_SEC, DST_OFFSET_SEC, NTP_SERVER);
 
@@ -582,6 +743,15 @@
    Serial.print(F(" | sound peak max ")); Serial.print(SOUND_MAX_DB, 0);
    Serial.println(F(" dB"));
 
+   // Full-scale swing around mid-rail is the loudest thing the ADC can
+   // report. A threshold above it can never fire.
+   float dbCeiling = countsToDb(ADC_MAX / 2.0f);
+   if (SOUND_MAX_DB >= dbCeiling) {
+     Serial.printf("# WARNING: SOUND_MAX_DB %.0f is above the %.0f dB this "
+                   "calibration can ever report - the sound alarm cannot fire. "
+                   "Recalibrate MIC_CAL_DB.\n", SOUND_MAX_DB, dbCeiling);
+   }
+
    delay(800);
    Serial.println(F("time_ms,temp_c,humidity_pct,lux,sound_avg_db,sound_peak_db,alerts"));
  }
@@ -589,8 +759,10 @@
  // ============================ LOOP ==========================
  void loop() {
    serviceAlarm();
-   handleWifi();
-   mqttService();
+   if (WIFI_ENABLE && !setupService()) {   // setup hotspot open -> Wi-Fi and MQTT wait
+     handleWifi();
+     mqttService();
+   }
 
    if (millis() - lastRead < READ_INTERVAL_MS) return;
    lastRead = millis();
@@ -614,6 +786,22 @@
    if (!luxOk && bh1750Ready) {
      luxFails++;
      Serial.print(F("# BH1750 read failed, total: ")); Serial.println(luxFails);
+   }
+
+   // Three bad cycles in a row (or a sensor that never came up at boot)
+   // -> clear the bus and re-begin, at most every 10 s.
+   static uint8_t       i2cBad      = 0;
+   static unsigned long lastRecover = 0;
+   if (shtReady && tempOk && bh1750Ready && luxOk) {
+     i2cBad = 0;
+   } else if (++i2cBad >= 3 && millis() - lastRecover > 10000) {
+     i2cBad = 0;
+     lastRecover = millis();
+     // gpio_get_level: Wire owns the pins, digitalRead would warn
+     Serial.printf("# I2C recover at %lu ms, wifi state %d, SDA=%d SCL=%d\n",
+                   millis(), (int)wifiState,
+                   gpio_get_level((gpio_num_t)I2C_SDA), gpio_get_level((gpio_num_t)I2C_SCL));
+     i2cRecover();
    }
 
    // sound

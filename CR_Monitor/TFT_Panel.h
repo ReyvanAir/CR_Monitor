@@ -324,7 +324,8 @@
 
    // --- footer: link state
    String foot;
-   if (!wifiUp)                foot = F("Wi-Fi DOWN    MQTT -");
+   if (setupOpen)              foot = "SETUP: join Wi-Fi ClassroomMonitor-" + nodeId + "  password " SETUP_AP_PASS;
+   else if (!wifiUp)           foot = F("Wi-Fi DOWN    MQTT -");
    else if (!mqtt.connected()) foot = F("Wi-Fi ok      MQTT down");
    else                        foot = "Wi-Fi ok      MQTT ok   seq " + String(seq);
    if (foot != lastFoot) {
